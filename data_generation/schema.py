@@ -5,6 +5,7 @@ import gzip
 import json
 import math
 import re
+import textwrap
 from pathlib import Path
 
 
@@ -62,7 +63,7 @@ def normalize_example(row, dataset, index):
 def build_messages(example, dataset, setting):
     task = {'gsm8k': 'Solve the math word problem. The final answer must be a number.',
             'triviaqa': 'Answer the trivia question. The final answer must be a short noun phrase.',
-            'humaneval': 'Solve the Python programming task. Preserve the required function name and signature. Return a complete Python function, without tests.'}[dataset]
+            'humaneval': 'Complete the given Python function. Return only the missing function body, without repeating the function signature or docstring, and without tests.'}[dataset]
     if setting == 'reasoning_augmented':
         instruction = task + '\nExplain your reasoning with each step starting exactly as "Step 1:", "Step 2:", and so on, then write exactly "Final Answer:" followed by the final answer. For Python, put the final code after that marker.'
     else:
@@ -71,22 +72,53 @@ def build_messages(example, dataset, setting):
     return [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': example['question']}]
 
 
-def answer_span(text, setting):
+def answer_span(text, setting, dataset=None):
     if setting == 'answer_only':
         return 0, len(text), True
-    matches = list(re.finditer(r'(?im)^\s*Final\s+Answer\s*:\s*', text))
+    # Preserve code indentation after the marker for HumanEval.
+    pattern = r'(?im)^\s*Final\s+Answer\s*:'
+    if dataset != 'humaneval':
+        pattern += r'\s*'
+    matches = list(re.finditer(pattern, text))
     if matches:
         return matches[-1].end(), len(text), True
     return len(text), len(text), False
 
 
+# Same boxed extractor as bsdetector__qwen/llama__humaneval__reasoning_augmented.py.
+def extract_boxed_content(text: str) -> str:
+
+    s = str(text)
+    marker = r"\boxed"
+    idx = s.find(marker)
+    if idx < 0:
+        return s
+
+    brace_start = s.find("{", idx + len(marker))
+    if brace_start < 0:
+        return s
+
+    depth = 0
+    for pos in range(brace_start, len(s)):
+        ch = s[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return s[brace_start + 1:pos]
+    return s[brace_start + 1:]
+
+
 def clean_answer(text, dataset):
-    text = text.strip()
     if dataset == 'humaneval':
+        text = extract_boxed_content(text)
         match = re.search(r'```(?:python)?\s*\n(.*?)```', text, re.S | re.I)
         if match:
-            return match.group(1).rstrip()
-    return text
+            text = match.group(1)
+        # Dedent before strip: strip alone removes only the first line's indentation.
+        return textwrap.dedent(text).strip()
+    return text.strip()
 
 
 def prob_info(steps):
@@ -99,7 +131,7 @@ def prob_info(steps):
 
 def reasoning_response(generation, dataset, setting='reasoning_augmented'):
     text = generation['raw_text']
-    start, end, found = answer_span(text, setting)
+    start, end, found = answer_span(text, setting, dataset)
     
     answer_steps = [s for s in generation['steps'] if s['char_end'] > start]
     reason_steps = [s for s in generation['steps'] if s['char_end'] <= start]
@@ -118,7 +150,7 @@ def reasoning_response(generation, dataset, setting='reasoning_augmented'):
 
 def finalize_generation(generation, example, dataset, setting, evaluator):
     text = generation['raw_text']
-    start, end, found = answer_span(text, setting)
+    start, end, found = answer_span(text, setting, dataset)
     answer = clean_answer(text[start:end], dataset) if found else ''
     generation.update(text=answer, final_answer_marker_found=found)
     verdict = evaluator(example, answer) if found else {'correct': 0, 'status': 'missing_final_answer_marker'}

@@ -100,6 +100,15 @@ def evaluate_stats(estimator, stats):
     return numeric(result[0])
 
 
+def render_prompt(tokenizer, messages, family):
+    if not getattr(tokenizer, 'chat_template', None):
+        # Match the existing HFBackend plain-text fallback for base models.
+        return '\n\n'.join(m['role'].capitalize() + ': ' + m['content'] for m in messages) + '\n\nAssistant:'
+    options = {'enable_thinking': False} if family == 'qwen' else {}
+    return tokenizer.apply_chat_template(messages, tokenize=False,
+                                         add_generation_prompt=True, **options)
+
+
 def load_model(args):
     from lm_polygraph.utils.generation_parameters import GenerationParameters
     params = GenerationParameters(max_new_tokens=args.max_new_tokens)
@@ -125,11 +134,10 @@ def load_model(args):
             rendered = []
             for text in texts:
                 if isinstance(text, list):
-                    options = {'enable_thinking':False} if args.family == 'qwen' else {}
-                    text = self.tokenizer.apply_chat_template(text, tokenize=False,
-                                add_generation_prompt=True, **options)
+                    text = render_prompt(self.tokenizer, text, args.family)
                 rendered.append(text)
-            return self.tokenizer(rendered, padding=True, return_tensors='pt', add_special_tokens=False)
+            return self.tokenizer(rendered, padding=True, return_tensors='pt',
+                                  add_special_tokens=not bool(getattr(self.tokenizer, 'chat_template', None)))
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = 'left'
@@ -226,12 +234,11 @@ def main(argv=None, fixed=None):
                     if args.family == 'deepseek':
                         prompt = '\n\n'.join(m['content'] for m in messages)
                     else:
-                        kwargs = {'enable_thinking':False} if args.family == 'qwen' else {}
-                        prompt = model.tokenizer.apply_chat_template(messages,tokenize=False,add_generation_prompt=True,**kwargs)
+                        prompt = render_prompt(model.tokenizer, messages, args.family)
                     result = estimate_uncertainty(model,estimator,input_text=prompt)
                     score = numeric(result.uncertainty)
                     answer = result.generation_text
-                    start, end, found = answer_span(answer,args.setting)
+                    start, end, found = answer_span(answer,args.setting,args.dataset)
                     evaluation = (evaluator(example,clean_answer(answer[start:end],args.dataset))
                                   if found else {'correct':None,'status':'missing_final_answer'})
                     correct = evaluation['correct']
@@ -307,28 +314,59 @@ def normalize_example(row, dataset, index):
     return {'id': str(qid), 'question': question, 'gt': gt}
 
 def build_messages(example, dataset, setting):
-    task = {'gsm8k': 'Solve the math word problem. The final answer must be a number.', 'triviaqa': 'Answer the trivia question. The final answer must be a short noun phrase.', 'humaneval': 'Solve the Python programming task. Preserve the required function name and signature. Return a complete Python function, without tests.'}[dataset]
+    task = {'gsm8k': 'Solve the math word problem. The final answer must be a number.', 'triviaqa': 'Answer the trivia question. The final answer must be a short noun phrase.', 'humaneval': 'Complete the given Python function. Return only the missing function body, without repeating the function signature or docstring, and without tests.'}[dataset]
     if setting == 'reasoning_augmented':
         instruction = task + '\nExplain your reasoning in numbered steps, then write exactly "Final Answer:" followed by the final answer. For Python, put the final code after that marker.'
     else:
         instruction = task + '\nReturn only the final answer. No reasoning or explanations. For Python return code only, without Markdown fences.'
     return [{'role': 'system', 'content': instruction}, {'role': 'user', 'content': example['question']}]
 
-def answer_span(text, setting):
+def answer_span(text, setting, dataset=None):
     if setting == 'answer_only':
         return (0, len(text), True)
-    matches = list(re.finditer('(?im)^\\s*Final\\s+Answer\\s*:\\s*', text))
+    # Preserve code indentation after the marker for HumanEval.
+    pattern = r'(?im)^\s*Final\s+Answer\s*:'
+    if dataset != 'humaneval':
+        pattern += r'\s*'
+    matches = list(re.finditer(pattern, text))
     if matches:
         return (matches[-1].end(), len(text), True)
     return (len(text), len(text), False)
 
+# Same boxed extractor as bsdetector__qwen/llama__humaneval__reasoning_augmented.py.
+def extract_boxed_content(text: str) -> str:
+
+    s = str(text)
+    marker = r"\boxed"
+    idx = s.find(marker)
+    if idx < 0:
+        return s
+
+    brace_start = s.find("{", idx + len(marker))
+    if brace_start < 0:
+        return s
+
+    depth = 0
+    for pos in range(brace_start, len(s)):
+        ch = s[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return s[brace_start + 1:pos]
+    return s[brace_start + 1:]
+
+
 def clean_answer(text, dataset):
-    text = text.strip()
     if dataset == 'humaneval':
-        match = re.search('```(?:python)?\\s*\\n(.*?)```', text, re.S | re.I)
+        text = extract_boxed_content(text)
+        match = re.search(r'```(?:python)?\s*\n(.*?)```', text, re.S | re.I)
         if match:
-            return match.group(1).rstrip()
-    return text
+            text = match.group(1)
+        # Dedent before strip: strip alone removes only the first line's indentation.
+        return textwrap.dedent(text).strip()
+    return text.strip()
 
 def normalize_trivia(text):
     text = str(text).lower().translate(str.maketrans('', '', string.punctuation))
